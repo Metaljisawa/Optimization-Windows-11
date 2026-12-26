@@ -1,483 +1,566 @@
-##########
-# Optimization-Windows11 - adapté par Armand depuis Optimization-Windows-V3 (Metaljisawa)
-# Base d'origine : https://github.com/Disassembler0/Win10-Initial-Setup-Script
-# Toutes les fonctions sont sans effet si la clé/valeur n'existe pas (ErrorAction SilentlyContinue),
-# et fournies par paires Disable-/Enable- pour rester réversibles.
-##########
+﻿#Requires -Version 5.1
+<#
+    Moteur d'Optimization-Windows-11.
 
-# ------------------------------------------------------------------
-#region Utilitaires
-# ------------------------------------------------------------------
+    Principe, pour chaque opération :
+      lire l'état -> déjà conforme ? -> journaliser l'état d'origine -> modifier -> relire pour vérifier
+
+    Aucune erreur n'est masquée : une opération est « Appliqué » seulement si la relecture le confirme.
+    L'annulation remet l'état d'origine enregistré, et non une valeur supposée « par défaut ».
+#>
+
+$ErrorActionPreference = 'Stop'
+
+$script:OperationTypes = 'Registry', 'Service', 'Task', 'Appx', 'Feature', 'FirewallGroup',
+                         'NetBios', 'SmbServer1', 'DefenderCfa', 'Hibernation'
+$script:NetBtPath  = 'SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
+$script:AppxCache  = $null
+
+#region Contexte ------------------------------------------------------------------------
 
 function Test-IsAdmin {
-    <#
-        Vérifie que le script tourne en administrateur. Beaucoup de tweaks
-        échouent silencieusement sinon.
-    #>
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    return ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function New-RestorePointSafe {
+function Get-InteractiveUserSid {
     <#
-        Crée un point de restauration système avant d'appliquer des tweaks.
-        Best-effort : la fréquence de création est limitée par Windows (24h par défaut),
-        donc l'échec est normal si un point récent existe déjà.
+        SID de l'utilisateur dont la session est ouverte. Si un utilisateur standard élève le script avec
+        un autre compte administrateur, HKCU désigne l'administrateur : on cible donc la ruche du
+        propriétaire de l'Explorateur de la session courante.
     #>
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" | Select-Object -First 1
+    if ($shell) {
+        $owner = Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid
+        if ($owner.ReturnValue -eq 0 -and $owner.Sid) { return $owner.Sid }
+    }
+    return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Get-DataFolder { return (Join-Path $env:ProgramData 'Optimization-Windows-11') }
+
+function Initialize-DataFolder {
+    <#
+        Dossier des journaux. L'annulation s'exécute en administrateur à partir de ces fichiers : un
+        utilisateur standard ne doit donc pas pouvoir les écrire (sinon élévation de privilèges).
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-IsAdmin)) {
+        [void][IO.Directory]::CreateDirectory($Path)
+        return
+    }
+
+    $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    $system = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+
+    if (Test-Path -LiteralPath $Path) {
+        $item  = Get-Item -LiteralPath $Path -Force
+        $acl   = Get-Acl -LiteralPath $Path
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+        $isLink = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        if ($isLink -or -not $acl.AreAccessRulesProtected -or $owner -notin $admins, $system) {
+            throw "Le dossier '$Path' n'a pas été créé par cet outil en administrateur. Par sécurité, vérifiez son contenu puis supprimez-le."
+        }
+        return
+    }
+
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner($admins)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $admins, $system) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    [void][IO.Directory]::CreateDirectory($Path, $acl)
+}
+
+#endregion
+
+#region Catalogue -----------------------------------------------------------------------
+
+function Get-OperationKey {
+    param([Parameter(Mandatory)]$Operation)
+    return (@($Operation.Type, $Operation.Path, $Operation.Name) | Where-Object { $_ }) -join '|'
+}
+
+function Import-Win11Catalog {
+    param([string]$Path = (Join-Path $PSScriptRoot 'Win11.Catalog.psd1'))
+
+    $data = Import-PowerShellDataFile -LiteralPath $Path
+    $catalog = New-Object Collections.Generic.List[object]
+
+    foreach ($t in $data.Tweaks) {
+        $catalog.Add([pscustomobject]@{
+            Id = $t.Id; Category = $t.Category; Label = $t.Label; Risk = $t.Risk; Note = $t.Note
+            Recommended = [bool]$t.Recommended; Restart = $t.Restart; Reversible = $true
+            BlockInRemoteSession = [bool]$t.BlockInRemoteSession
+            Operations = @($t.Operations)
+        })
+    }
+    foreach ($a in $data.Apps) {
+        $catalog.Add([pscustomobject]@{
+            Id = "App.$($a.Id)"; Category = 'Applications'; Label = "Désinstaller : $($a.Label)"; Risk = $a.Risk; Note = $a.Note
+            Recommended = $false; Restart = 'Aucun'; Reversible = $false
+            BlockInRemoteSession = $false
+            Operations = @(@{ Type = 'Appx'; Name = $a.Package })
+        })
+    }
+
+    # Un catalogue mal modifié doit échouer ici, pas au milieu des changements.
+    $ids = @{}
+    foreach ($t in $catalog) {
+        if (-not $t.Id -or -not $t.Label) { throw "Catalogue : entrée sans Id ou sans Label." }
+        if ($ids.ContainsKey($t.Id))      { throw "Catalogue : identifiant en double '$($t.Id)'." }
+        $ids[$t.Id] = $true
+        if ($t.Risk -notin 'Faible', 'Modéré', 'Élevé')          { throw "Catalogue : risque invalide pour '$($t.Id)'." }
+        if ($t.Restart -notin 'Aucun', 'Session', 'Système')     { throw "Catalogue : Restart invalide pour '$($t.Id)'." }
+        if ($t.Recommended -and ($t.Risk -ne 'Faible' -or -not $t.Reversible)) {
+            throw "Catalogue : '$($t.Id)' ne peut pas être recommandé (risque ou irréversibilité)."
+        }
+        if ($t.Operations.Count -eq 0) { throw "Catalogue : '$($t.Id)' n'a aucune opération." }
+        foreach ($op in $t.Operations) {
+            if ($op.Type -notin $script:OperationTypes) { throw "Catalogue : type '$($op.Type)' inconnu dans '$($t.Id)'." }
+            if ($op.Type -in 'Registry', 'Service', 'Task', 'Appx', 'Feature', 'FirewallGroup' -and -not $op.Name) {
+                throw "Catalogue : opération $($op.Type) sans Name dans '$($t.Id)'."
+            }
+            if ($op.Type -eq 'Registry' -and ($op.Path -notmatch '^HK(LM|CU):\\.+' -or $null -eq $op.Value)) {
+                throw "Catalogue : opération Registry invalide dans '$($t.Id)'."
+            }
+        }
+    }
+    return $catalog.ToArray()
+}
+
+#endregion
+
+#region Registre ------------------------------------------------------------------------
+
+function Resolve-RegistryPath {
+    param([string]$Path, [string]$UserSid)
+    if ($Path -match '^HKLM:\\(.+)$') {
+        return [pscustomobject]@{ Hive = [Microsoft.Win32.RegistryHive]::LocalMachine; SubKey = $Matches[1] }
+    }
+    if ($Path -match '^HKCU:\\(.+)$') {
+        $sub = $Matches[1]
+        if ($UserSid -notmatch '^S-1-[\d-]+$') { throw "SID utilisateur invalide." }
+        return [pscustomobject]@{ Hive = [Microsoft.Win32.RegistryHive]::Users; SubKey = "$UserSid\$sub" }
+    }
+    throw "Chemin de registre non pris en charge : $Path"
+}
+
+function Open-RegistryBase {
+    param($Location)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Location.Hive, [Microsoft.Win32.RegistryView]::Registry64)
+    if ($Location.Hive -eq [Microsoft.Win32.RegistryHive]::Users) {
+        $root = $base.OpenSubKey($Location.SubKey.Split('\')[0])
+        if (-not $root) { $base.Close(); throw "La session de l'utilisateur concerné n'est pas ouverte (ruche non chargée)." }
+        $root.Close()
+    }
+    return $base
+}
+
+function Get-RegistryState {
+    param([string]$Path, [string]$Name, [string]$UserSid)
+    $loc = Resolve-RegistryPath $Path $UserSid
+    $base = Open-RegistryBase $loc
     try {
-        Enable-ComputerRestore -Drive "$env:SYSTEMDRIVE" -ErrorAction SilentlyContinue
-        Checkpoint-Computer -Description "Avant Optimization-Windows11" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
-        Write-Output "Point de restauration créé."
-        return $true
-    } catch {
-        Write-Warning "Impossible de créer un point de restauration (peut-être déjà un point récent) : $($_.Exception.Message)"
-        return $false
+        $key = $base.OpenSubKey($loc.SubKey)
+        if (-not $key) { return [pscustomobject]@{ KeyExists = $false; Exists = $false; Kind = $null; Value = $null } }
+        try {
+            if ($key.GetValueNames() -notcontains $Name) {
+                return [pscustomobject]@{ KeyExists = $true; Exists = $false; Kind = $null; Value = $null }
+            }
+            return [pscustomobject]@{
+                KeyExists = $true; Exists = $true
+                Kind  = [string]$key.GetValueKind($Name)
+                Value = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            }
+        } finally { $key.Close() }
+    } finally { $base.Close() }
+}
+
+function Set-RegistryState {
+    # Écrit une valeur, ou la supprime si State.Exists est faux.
+    param([string]$Path, [string]$Name, $State, [string]$UserSid)
+    $loc = Resolve-RegistryPath $Path $UserSid
+    $base = Open-RegistryBase $loc
+    try {
+        if ($State.Exists) {
+            $value = switch ($State.Kind) {
+                'DWord'       { [int]$State.Value }
+                'QWord'       { [long]$State.Value }
+                'Binary'      { , [byte[]]@($State.Value) }
+                'MultiString' { , [string[]]@($State.Value) }
+                default       { [string]$State.Value }
+            }
+            $key = $base.CreateSubKey($loc.SubKey)
+            try { $key.SetValue($Name, $value, [Microsoft.Win32.RegistryValueKind]$State.Kind) } finally { $key.Close() }
+            return
+        }
+        $key = $base.OpenSubKey($loc.SubKey, $true)
+        if (-not $key) { return }
+        try {
+            $key.DeleteValue($Name, $false)
+            $empty = ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0)
+        } finally { $key.Close() }
+        # La clé n'existait pas avant l'outil : on la retire si elle est redevenue vide.
+        if (-not $State.KeyExists -and $empty) { $base.DeleteSubKey($loc.SubKey, $false) }
+    } finally { $base.Close() }
+}
+
+#endregion
+
+#region Applications --------------------------------------------------------------------
+
+function Get-AppxInventory {
+    if ($null -eq $script:AppxCache) {
+        if (Test-IsAdmin) {
+            # Un paquet seulement « préparé » (Staged) n'est installé pour personne.
+            $installed = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main, Bundle | Where-Object {
+                $info = @($_.PackageUserInformation)
+                $info.Count -eq 0 -or @($info | Where-Object { [string]$_.InstallState -eq 'Installed' }).Count -gt 0
+            })
+            $provisioned = @(Get-AppxProvisionedPackage -Online)
+        } else {
+            $installed   = @(Get-AppxPackage -PackageTypeFilter Main, Bundle)
+            $provisioned = @()
+        }
+        $script:AppxCache = [pscustomobject]@{ Installed = $installed; Provisioned = $provisioned }
+    }
+    return $script:AppxCache
+}
+
+function Remove-AppxCompletely {
+    param([string]$Name)
+    $inventory = Get-AppxInventory
+    $packages  = @($inventory.Installed | Where-Object { $_.Name -eq $Name })
+    # -AllUsers agit sur le paquet parent : si c'est un bundle, c'est lui qu'il faut viser.
+    $bundles   = @($packages | Where-Object { $_.IsBundle })
+    if ($bundles.Count -gt 0) { $packages = $bundles }
+
+    try {
+        # Déprovisionner d'abord : évite une réinstallation pour les nouveaux comptes.
+        foreach ($p in @($inventory.Provisioned | Where-Object { $_.DisplayName -eq $Name })) {
+            [void](Remove-AppxProvisionedPackage -Online -PackageName $p.PackageName)
+        }
+        foreach ($p in $packages) { Remove-AppxPackage -Package $p.PackageFullName -AllUsers }
+    } finally { $script:AppxCache = $null }
+}
+
+#endregion
+
+#region Opérations ----------------------------------------------------------------------
+
+function Get-OperationState {
+    # Renvoie l'état actuel (sérialisable en JSON), ou $null si l'opération est sans objet sur ce PC.
+    param([Parameter(Mandatory)]$Operation, [string]$UserSid)
+
+    switch ($Operation.Type) {
+        'Registry' { return Get-RegistryState $Operation.Path $Operation.Name $UserSid }
+        'Service' {
+            $s = Get-CimInstance Win32_Service -Filter "Name='$($Operation.Name)'"
+            if (-not $s) { return $null }
+            return [pscustomobject]@{ StartMode = $s.StartMode; Delayed = [bool]$s.DelayedAutoStart; Running = ($s.State -eq 'Running') }
+        }
+        'Task' {
+            $task = Get-ScheduledTask -TaskPath $Operation.Path -ErrorAction SilentlyContinue |
+                Where-Object { $_.TaskName -eq $Operation.Name }
+            if (-not $task) { return $null }
+            return [pscustomobject]@{ Enabled = [bool]$task.Settings.Enabled }
+        }
+        'Appx' {
+            $inventory = Get-AppxInventory
+            $installed = @($inventory.Installed | Where-Object { $_.Name -eq $Operation.Name } | ForEach-Object { $_.PackageFullName })
+            $provisioned = @($inventory.Provisioned | Where-Object { $_.DisplayName -eq $Operation.Name } | ForEach-Object { $_.PackageName })
+            if ($installed.Count + $provisioned.Count -eq 0) { return $null }
+            return [pscustomobject]@{ Installed = $installed; Provisioned = $provisioned }
+        }
+        'Feature' {
+            $f = Get-WindowsOptionalFeature -Online -FeatureName $Operation.Name
+            if (-not $f) { return $null }
+            return [pscustomobject]@{ Enabled = ([string]$f.State -like 'Enable*') }
+        }
+        'FirewallGroup' {
+            $rules = @(Get-NetFirewallRule -Group $Operation.Name -ErrorAction SilentlyContinue)
+            if ($rules.Count -eq 0) { return $null }
+            return [pscustomobject]@{ EnabledRules = @($rules | Where-Object { [string]$_.Enabled -eq 'True' } | ForEach-Object { $_.Name }) }
+        }
+        'NetBios' {
+            $names = @(Get-ChildItem "HKLM:\$script:NetBtPath" | ForEach-Object { $_.PSChildName })
+            if ($names.Count -eq 0) { return $null }
+            return [pscustomobject]@{ Interfaces = @(foreach ($n in $names) {
+                [pscustomobject]@{ Name = $n; State = (Get-RegistryState "HKLM:\$script:NetBtPath\$n" 'NetbiosOptions') }
+            }) }
+        }
+        'SmbServer1'  { return [pscustomobject]@{ Enabled = [bool](Get-SmbServerConfiguration).EnableSMB1Protocol } }
+        'DefenderCfa' {
+            $value = (Get-MpPreference).EnableControlledFolderAccess
+            if ($null -eq $value) { return $null }
+            return [pscustomobject]@{ Value = [int]$value }
+        }
+        'Hibernation' {
+            $s = Get-RegistryState 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled'
+            return [pscustomobject]@{ Enabled = ($s.Exists -and $s.Value -ne 0) }
+        }
+    }
+}
+
+function Test-OperationDesired {
+    param([Parameter(Mandatory)]$Operation, $State)
+    if ($null -eq $State) { return ($Operation.Type -eq 'Appx') }   # paquet absent = objectif atteint
+    switch ($Operation.Type) {
+        'Registry'      { return ($State.Exists -and [string]$State.Value -eq [string]$Operation.Value) }
+        'Service'       { return ($State.StartMode -eq 'Disabled') }
+        'Appx'          { return $false }
+        'FirewallGroup' { return (@($State.EnabledRules).Count -eq 0) }
+        'NetBios'       { return (@($State.Interfaces | Where-Object { -not $_.State.Exists -or $_.State.Value -ne 2 }).Count -eq 0) }
+        'DefenderCfa'   { return ($State.Value -eq $Operation.Value) }
+        default         { return (-not $State.Enabled) }            # Task, Feature, SmbServer1, Hibernation
+    }
+}
+
+function Set-Hibernation {
+    param([bool]$Enabled)
+    $mode = if ($Enabled) { 'on' } else { 'off' }
+    & "$env:SystemRoot\System32\powercfg.exe" /hibernate $mode
+    if ($LASTEXITCODE -ne 0) { throw "powercfg a échoué (code $LASTEXITCODE)." }
+}
+
+function Set-OperationDesired {
+    param([Parameter(Mandatory)]$Operation, $State, [string]$UserSid)
+    switch ($Operation.Type) {
+        'Registry' {
+            $kind = if ($Operation.Value -is [string]) { 'String' } else { 'DWord' }
+            Set-RegistryState $Operation.Path $Operation.Name ([pscustomobject]@{ Exists = $true; Kind = $kind; Value = $Operation.Value }) $UserSid
+        }
+        'Service' {
+            Set-Service -Name $Operation.Name -StartupType Disabled
+            if ($State.Running) { Stop-Service -Name $Operation.Name -Force -WarningAction SilentlyContinue }
+        }
+        'Task'          { [void](Disable-ScheduledTask -TaskPath $Operation.Path -TaskName $Operation.Name) }
+        'Appx'          { Remove-AppxCompletely $Operation.Name }
+        'Feature'       { [void](Disable-WindowsOptionalFeature -Online -FeatureName $Operation.Name -NoRestart -WarningAction SilentlyContinue) }
+        'FirewallGroup' { Disable-NetFirewallRule -Name $State.EnabledRules }
+        'NetBios' {
+            foreach ($i in $State.Interfaces) {
+                Set-RegistryState "HKLM:\$script:NetBtPath\$($i.Name)" 'NetbiosOptions' ([pscustomobject]@{ Exists = $true; Kind = 'DWord'; Value = 2 })
+            }
+        }
+        'SmbServer1'  { Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force }
+        'DefenderCfa' { Set-MpPreference -EnableControlledFolderAccess $Operation.Value }
+        'Hibernation' { Set-Hibernation $false }
+    }
+}
+
+function Restore-OperationState {
+    # $State vient du journal ; les cibles (clé, service...) viennent toujours du catalogue.
+    param([Parameter(Mandatory)]$Operation, [Parameter(Mandatory)]$State, [string]$UserSid)
+    switch ($Operation.Type) {
+        'Registry' { Set-RegistryState $Operation.Path $Operation.Name $State $UserSid }
+        'Service' {
+            if ($State.StartMode -eq 'Auto' -and $State.Delayed) {
+                & "$env:SystemRoot\System32\sc.exe" config $Operation.Name start= delayed-auto | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "sc.exe a échoué (code $LASTEXITCODE)." }
+            } else {
+                $type = switch ($State.StartMode) { 'Auto' { 'Automatic' } 'Manual' { 'Manual' } 'Disabled' { 'Disabled' }
+                                                    default { throw "Mode de démarrage inattendu : $_" } }
+                Set-Service -Name $Operation.Name -StartupType $type
+            }
+            if ($State.Running) { Start-Service -Name $Operation.Name -WarningAction SilentlyContinue }
+        }
+        'Task'    { if ($State.Enabled) { [void](Enable-ScheduledTask -TaskPath $Operation.Path -TaskName $Operation.Name) } }
+        'Feature' { if ($State.Enabled) { [void](Enable-WindowsOptionalFeature -Online -FeatureName $Operation.Name -All -NoRestart -WarningAction SilentlyContinue) } }
+        'FirewallGroup' {
+            $known = @(Get-NetFirewallRule -Group $Operation.Name | ForEach-Object { $_.Name })
+            $names = @($State.EnabledRules | Where-Object { $_ -in $known })
+            if ($names.Count -gt 0) { Enable-NetFirewallRule -Name $names }
+        }
+        'NetBios' {
+            $present = @(Get-ChildItem "HKLM:\$script:NetBtPath" | ForEach-Object { $_.PSChildName })
+            foreach ($i in @($State.Interfaces | Where-Object { $_.Name -in $present })) {
+                Set-RegistryState "HKLM:\$script:NetBtPath\$($i.Name)" 'NetbiosOptions' $i.State
+            }
+        }
+        'SmbServer1'  { Set-SmbServerConfiguration -EnableSMB1Protocol ([bool]$State.Enabled) -Force }
+        'DefenderCfa' { Set-MpPreference -EnableControlledFolderAccess ([int]$State.Value) }
+        'Hibernation' { Set-Hibernation ([bool]$State.Enabled) }
+        default       { throw "Restauration non prise en charge pour '$($Operation.Type)'." }
     }
 }
 
 #endregion
 
-# ------------------------------------------------------------------
-#region Bloatware
-# ------------------------------------------------------------------
+#region Journal -------------------------------------------------------------------------
 
-function Remove-BloatwareApp {
+function Save-Journal {
+    # Écriture puis remplacement : une coupure ne laisse jamais un journal tronqué.
+    param($Journal, [string]$Path)
+    $temp = "$Path.tmp"
+    [IO.File]::WriteAllText($temp, (ConvertTo-Json $Journal -Depth 10), (New-Object Text.UTF8Encoding $true))
+    Move-Item -LiteralPath $temp -Destination $Path -Force
+}
+
+function Get-Win11Journal {
+    # Journaux encore annulables, du plus récent au plus ancien.
+    param([string]$DataFolder = (Get-DataFolder))
+    if (-not (Test-Path -LiteralPath $DataFolder)) { return }
+    Get-ChildItem -LiteralPath $DataFolder -Filter '*.journal.json' -File | Sort-Object Name -Descending
+}
+
+#endregion
+
+#region API publique --------------------------------------------------------------------
+
+function Get-Win11TweakStatus {
+    <# Lecture seule. Statuts : Actif, Inactif, Partiel, Absent, Inconnu. #>
+    param([Parameter(Mandatory)]$Tweak, [string]$UserSid = (Get-InteractiveUserSid))
+    $desired = 0; $other = 0
+    foreach ($op in $Tweak.Operations) {
+        try { $state = Get-OperationState $op $UserSid } catch { return 'Inconnu' }
+        if ($null -eq $state) { continue }
+        if (Test-OperationDesired $op $state) { $desired++ } else { $other++ }
+    }
+    if ($desired + $other -eq 0) { return 'Absent' }
+    if ($Tweak.Category -eq 'Applications') { return 'Installé' }
+    if ($other -eq 0)   { return 'Actif' }
+    if ($desired -eq 0) { return 'Inactif' }
+    return 'Partiel'
+}
+
+function Invoke-Win11Tweak {
     <#
-        Supprime une application préinstallée pour tous les utilisateurs actuels
-        ET retire le paquet provisionné pour qu'elle ne revienne pas pour les
-        futurs comptes utilisateurs (Get-AppxProvisionedPackage).
+        Applique des tweaks. Renvoie un objet par tweak.
+        Statuts : Appliqué, Déjà en place, Non applicable, Partiel, Échec ; avec -Preview : Simulation, Inconnu.
     #>
     param(
-        [Parameter(Mandatory)][string]$PackageName,
-        [string]$DisplayName = $PackageName
+        [Parameter(Mandatory)][object[]]$Tweak,
+        [string]$DataFolder = (Get-DataFolder),
+        [string]$UserSid = (Get-InteractiveUserSid),
+        [switch]$Preview
     )
 
-    Write-Output "Suppression de $DisplayName..."
+    $journal = [pscustomobject]@{ Version = 1; Created = (Get-Date).ToString('s'); UserSid = $UserSid; Entries = @() }
+    $journalPath = Join-Path $DataFolder ('{0:yyyyMMdd-HHmmss-fff}.journal.json' -f (Get-Date))
+    if (-not $Preview) { Initialize-DataFolder $DataFolder }
 
-    Get-AppxPackage -Name $PackageName -AllUsers -ErrorAction SilentlyContinue |
-        Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+    foreach ($t in $Tweak) {
+        $changed = 0; $already = 0; $errors = @()
 
-    Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -eq $PackageName } |
-        Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
-}
-
-function Clear-BloatwareRegistryLeftovers {
-    <#
-        Nettoyage best-effort des résidus de tuiles du menu Démarrer après
-        suppression d'applications. Redémarre l'explorateur de tuiles.
-    #>
-    Write-Output "Nettoyage des résidus de tuiles du menu Démarrer..."
-    try {
-        $key = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount\*windows.data.placeholdertilecollection\Current" -ErrorAction SilentlyContinue
-        if ($key) {
-            Set-ItemProperty -Path $key.PSPath -Name "Data" -Type Binary -Value $key.Data[0..15]
+        if ($t.BlockInRemoteSession -and $env:SESSIONNAME -like 'RDP-*') {
+            [pscustomobject]@{ Id = $t.Id; Label = $t.Label; Status = 'Échec'; Restart = 'Aucun'
+                               Detail = 'Refusé : cette session est elle-même une session Bureau à distance.' }
+            continue
         }
-        Stop-Process -Name "StartMenuExperienceHost" -Force -ErrorAction SilentlyContinue
-        Stop-Process -Name "ShellExperienceHost" -Force -ErrorAction SilentlyContinue
-    } catch {
-        Write-Warning "Nettoyage des résidus : $($_.Exception.Message)"
+
+        foreach ($op in $t.Operations) {
+            $key = Get-OperationKey $op
+            try {
+                $before = Get-OperationState $op $UserSid
+                if ($null -eq $before) { continue }
+                if (Test-OperationDesired $op $before) { $already++; continue }
+                if ($Preview) { $changed++; continue }
+
+                $journal.Entries += [pscustomobject]@{ TweakId = $t.Id; Operation = $key; State = $before }
+                Save-Journal $journal $journalPath
+
+                Set-OperationDesired $op $before $UserSid | Out-Null
+                if (-not (Test-OperationDesired $op (Get-OperationState $op $UserSid))) {
+                    throw "modification non prise en compte (réglage protégé ou géré par une stratégie)"
+                }
+                $changed++
+            } catch {
+                $errors += "$key : $($_.Exception.Message.Trim())"
+            }
+        }
+
+        $status = if ($errors.Count -gt 0 -and $Preview) { 'Inconnu' }
+                  elseif ($errors.Count -gt 0) { if ($changed -gt 0) { 'Partiel' } else { 'Échec' } }
+                  elseif ($changed -gt 0)  { if ($Preview) { 'Simulation' } else { 'Appliqué' } }
+                  elseif ($already -gt 0)  { 'Déjà en place' }
+                  else                     { 'Non applicable' }
+
+        [pscustomobject]@{
+            Id = $t.Id; Label = $t.Label; Status = $status
+            Restart = $(if ($changed -gt 0) { $t.Restart } else { 'Aucun' })
+            Detail  = $(if ($errors.Count -gt 0) { $errors -join ' ; ' } elseif ($Preview -and $changed) { "$changed modification(s) à faire" } else { '' })
+        }
     }
+}
+
+function Undo-Win11Tweak {
+    <#
+        Restaure l'état enregistré dans un journal. Un réglage modifié entre-temps par l'utilisateur est laissé
+        tel quel. Statuts : Restauré, Ignoré, Manuel, Échec.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$JournalPath,
+        [Parameter(Mandatory)][object[]]$Catalog
+    )
+
+    $folder = Split-Path $JournalPath -Parent
+    Initialize-DataFolder $folder      # refuse un dossier accessible en écriture à d'autres
+    $journal = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($journal.Version -ne 1) { throw "Format de journal non pris en charge." }
+
+    $entries = @($journal.Entries)
+    [array]::Reverse($entries)
+    $failed = $false
+
+    foreach ($e in $entries) {
+        $status = 'Restauré'; $detail = ''
+        try {
+            $tweak = $Catalog | Where-Object { $_.Id -eq $e.TweakId } | Select-Object -First 1
+            $op = $tweak.Operations | Where-Object { (Get-OperationKey $_) -eq $e.Operation } | Select-Object -First 1
+            if (-not $op) { throw "opération absente du catalogue actuel" }
+
+            if ($op.Type -eq 'Appx') {
+                $status = 'Manuel'; $detail = "Réinstaller depuis le Microsoft Store : $($op.Name)"
+            } else {
+                $current = Get-OperationState $op $journal.UserSid
+                # Groupes (pare-feu, NetBIOS) : toujours restaurer, une application partielle a pu avoir lieu.
+                if ($op.Type -notin 'FirewallGroup', 'NetBios' -and -not (Test-OperationDesired $op $current)) {
+                    $status = 'Ignoré'; $detail = 'Réglage modifié depuis, ou jamais appliqué.'
+                } else {
+                    Restore-OperationState $op $e.State $journal.UserSid | Out-Null
+                    if ($op.Type -notin 'FirewallGroup', 'NetBios' -and
+                        (Test-OperationDesired $op (Get-OperationState $op $journal.UserSid)) -and
+                        -not (Test-OperationDesired $op $e.State)) {
+                        throw "restauration non prise en compte"
+                    }
+                }
+            }
+        } catch {
+            $status = 'Échec'; $detail = $_.Exception.Message; $failed = $true
+        }
+        [pscustomobject]@{ Id = $e.TweakId; Operation = $e.Operation; Status = $status; Detail = $detail }
+    }
+
+    # Tout est traité : ce journal ne sera plus proposé. En cas d'échec, il reste disponible.
+    if (-not $failed) { Move-Item -LiteralPath $JournalPath -Destination ($JournalPath -replace '\.journal\.json$', '.undone.json') -Force }
+}
+
+function New-Win11RestorePoint {
+    <#
+        Windows limite la création à un point par 24 h et Checkpoint-Computer se contente alors d'un
+        avertissement : on vérifie donc qu'un point a réellement été créé, ou qu'un point récent existe.
+    #>
+    $last = { Get-ComputerRestorePoint | Sort-Object SequenceNumber | Select-Object -Last 1 }
+    $before = & $last
+    Checkpoint-Computer -Description 'Avant Optimization-Windows-11' -RestorePointType MODIFY_SETTINGS -WarningAction SilentlyContinue
+    $after = & $last
+    if ($after -and (-not $before -or $after.SequenceNumber -ne $before.SequenceNumber)) { return 'Point de restauration créé.' }
+    if ($after) {
+        $date = [Management.ManagementDateTimeConverter]::ToDateTime($after.CreationTime)
+        if ($date -gt (Get-Date).AddHours(-24)) {
+            return "Aucun nouveau point (limite Windows : un par 24 h). Le dernier date du $($date.ToString('dd/MM/yyyy HH:mm'))."
+        }
+    }
+    throw "Aucun point de restauration n'a été créé."
 }
 
 #endregion
 
-# ------------------------------------------------------------------
-#region Confidentialité (Privacy Tweaks)
-# ------------------------------------------------------------------
-
-function Disable-Telemetry {
-    Write-Output "Désactivation de la télémétrie..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection" -Name "AllowTelemetry" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "AllowTelemetry" -Type DWord -Value 0
-    Disable-ScheduledTask -TaskName "Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser" -ErrorAction SilentlyContinue | Out-Null
-    Disable-ScheduledTask -TaskName "Microsoft\Windows\Application Experience\ProgramDataUpdater" -ErrorAction SilentlyContinue | Out-Null
-    Disable-ScheduledTask -TaskName "Microsoft\Windows\Customer Experience Improvement Program\Consolidator" -ErrorAction SilentlyContinue | Out-Null
-    Disable-ScheduledTask -TaskName "Microsoft\Windows\Customer Experience Improvement Program\UsbCeip" -ErrorAction SilentlyContinue | Out-Null
-}
-function Enable-Telemetry {
-    Write-Output "Réactivation de la télémétrie..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection" -Name "AllowTelemetry" -Type DWord -Value 3 -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "AllowTelemetry" -ErrorAction SilentlyContinue
-    Enable-ScheduledTask -TaskName "Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser" -ErrorAction SilentlyContinue | Out-Null
-    Enable-ScheduledTask -TaskName "Microsoft\Windows\Application Experience\ProgramDataUpdater" -ErrorAction SilentlyContinue | Out-Null
-    Enable-ScheduledTask -TaskName "Microsoft\Windows\Customer Experience Improvement Program\Consolidator" -ErrorAction SilentlyContinue | Out-Null
-    Enable-ScheduledTask -TaskName "Microsoft\Windows\Customer Experience Improvement Program\UsbCeip" -ErrorAction SilentlyContinue | Out-Null
-}
-
-function Disable-SmartScreen {
-    Write-Output "Désactivation du filtre SmartScreen..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "EnableSmartScreen" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-SmartScreen {
-    Write-Output "Réactivation du filtre SmartScreen..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "EnableSmartScreen" -ErrorAction SilentlyContinue
-}
-
-function Disable-WebSearch {
-    Write-Output "Désactivation de la recherche Bing dans le menu Démarrer..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search" -Name "BingSearchEnabled" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Name "DisableWebSearch" -Type DWord -Value 1
-}
-function Enable-WebSearch {
-    Write-Output "Réactivation de la recherche Bing dans le menu Démarrer..."
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search" -Name "BingSearchEnabled" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Name "DisableWebSearch" -ErrorAction SilentlyContinue
-}
-
-function Disable-StartRecommendations {
-    Write-Output "Désactivation des recommandations dans le menu Démarrer..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_IrisRecommendations" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-StartRecommendations {
-    Write-Output "Réactivation des recommandations dans le menu Démarrer..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_IrisRecommendations" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-
-function Disable-ActivityHistory {
-    Write-Output "Désactivation de l'historique d'activités..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "EnableActivityFeed" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "PublishUserActivities" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "UploadUserActivities" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-ActivityHistory {
-    Write-Output "Réactivation de l'historique d'activités..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "EnableActivityFeed" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "PublishUserActivities" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "UploadUserActivities" -ErrorAction SilentlyContinue
-}
-
-function Disable-BackgroundApps {
-    Write-Output "Désactivation des applications en arrière-plan..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -Type DWord -Value 2
-}
-function Enable-BackgroundApps {
-    Write-Output "Réactivation des applications en arrière-plan..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -ErrorAction SilentlyContinue
-}
-
-function Disable-Location {
-    Write-Output "Désactivation du service de localisation..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" -Name "DisableLocation" -Type DWord -Value 1
-}
-function Enable-Location {
-    Write-Output "Réactivation du service de localisation..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" -Name "DisableLocation" -ErrorAction SilentlyContinue
-}
-
-function Disable-Feedback {
-    Write-Output "Désactivation des demandes de feedback Windows..."
-    if (!(Test-Path "HKCU:\Software\Microsoft\Siuf\Rules")) { New-Item -Path "HKCU:\Software\Microsoft\Siuf\Rules" -Force | Out-Null }
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Siuf\Rules" -Name "NumberOfSIUFInPeriod" -Type DWord -Value 0
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "DoNotShowFeedbackNotifications" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-function Enable-Feedback {
-    Write-Output "Réactivation des demandes de feedback Windows..."
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Siuf\Rules" -Name "NumberOfSIUFInPeriod" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "DoNotShowFeedbackNotifications" -ErrorAction SilentlyContinue
-}
-
-function Disable-TailoredExperiences {
-    Write-Output "Désactivation des publicités personnalisées..."
-    if (!(Test-Path "HKCU:\Software\Policies\Microsoft\Windows\CloudContent")) { New-Item -Path "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" -Force | Out-Null }
-    Set-ItemProperty -Path "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" -Name "DisableTailoredExperiencesWithDiagnosticData" -Type DWord -Value 1
-}
-function Enable-TailoredExperiences {
-    Write-Output "Réactivation des publicités personnalisées..."
-    Remove-ItemProperty -Path "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" -Name "DisableTailoredExperiencesWithDiagnosticData" -ErrorAction SilentlyContinue
-}
-
-function Disable-AdvertisingID {
-    Write-Output "Désactivation de l'identifiant publicitaire..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo" -Name "DisabledByGroupPolicy" -Type DWord -Value 1
-}
-function Enable-AdvertisingID {
-    Write-Output "Réactivation de l'identifiant publicitaire..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo" -Name "DisabledByGroupPolicy" -ErrorAction SilentlyContinue
-}
-
-function Disable-Cortana {
-    Write-Output "Désactivation de Cortana (résiduel)..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Name "AllowCortana" -Type DWord -Value 0
-}
-function Enable-Cortana {
-    Write-Output "Réactivation de Cortana..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Name "AllowCortana" -ErrorAction SilentlyContinue
-}
-
-function Disable-RecentFiles {
-    Write-Output "Désactivation de la liste des fichiers récents..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer")) { New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "NoRecentDocsHistory" -Type DWord -Value 1
-}
-function Enable-RecentFiles {
-    Write-Output "Réactivation de la liste des fichiers récents..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "NoRecentDocsHistory" -ErrorAction SilentlyContinue
-}
-
-# --- Spécifique Windows 11 ---
-
-function Disable-Widgets {
-    Write-Output "Désactivation des Widgets (panneau actualités et centres d'intérêt)..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Dsh")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" -Name "AllowNewsAndInterests" -Type DWord -Value 0
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarDa" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-Widgets {
-    Write-Output "Réactivation des Widgets..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" -Name "AllowNewsAndInterests" -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarDa" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-
-function Disable-Copilot {
-    Write-Output "Désactivation de Copilot..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot" -Name "TurnOffWindowsCopilot" -Type DWord -Value 1
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "ShowCopilotButton" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-Copilot {
-    Write-Output "Réactivation de Copilot..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot" -Name "TurnOffWindowsCopilot" -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "ShowCopilotButton" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-
-function Disable-ChatIcon {
-    # NOTE : l'icône Chat/Teams a été retirée par défaut sur les builds récentes de Windows 11 (23H2+).
-    # Cette fonction reste sans effet (no-op propre) sur ces versions, mais utile si présente.
-    Write-Output "Désactivation de l'icône Chat/Teams dans la barre des tâches (si présente)..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarMn" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-ChatIcon {
-    Write-Output "Réactivation de l'icône Chat/Teams..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarMn" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-
-#endregion
-
-# ------------------------------------------------------------------
-#region Sécurité (Security Tweaks)
-# ------------------------------------------------------------------
-
-function Set-UACHigh {
-    Write-Output "Réglage de l'UAC au niveau maximum..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "ConsentPromptBehaviorAdmin" -Type DWord -Value 5 -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "PromptOnSecureDesktop" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-function Set-UACLow {
-    Write-Output "Réglage de l'UAC au niveau minimum (déconseillé)..."
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "ConsentPromptBehaviorAdmin" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "PromptOnSecureDesktop" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-
-function Disable-SMB1 {
-    Write-Output "Désactivation du protocole SMB 1.0 (obsolète, faille EternalBlue)..."
-    Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -ErrorAction SilentlyContinue
-    Disable-WindowsOptionalFeature -Online -FeatureName "SMB1Protocol" -NoRestart -ErrorAction SilentlyContinue | Out-Null
-}
-function Enable-SMB1 {
-    Write-Output "Réactivation du protocole SMB 1.0..."
-    Set-SmbServerConfiguration -EnableSMB1Protocol $true -Force -ErrorAction SilentlyContinue
-    Enable-WindowsOptionalFeature -Online -FeatureName "SMB1Protocol" -NoRestart -ErrorAction SilentlyContinue | Out-Null
-}
-
-function Disable-NetBIOS {
-    Write-Output "Désactivation de NetBIOS sur TCP/IP..."
-    Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\services\NetBT\Parameters\Interfaces" -ErrorAction SilentlyContinue | ForEach-Object {
-        Set-ItemProperty -Path $_.PsPath -Name "NetbiosOptions" -Type DWord -Value 2
-    }
-}
-function Enable-NetBIOS {
-    Write-Output "Réactivation de NetBIOS sur TCP/IP..."
-    Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\services\NetBT\Parameters\Interfaces" -ErrorAction SilentlyContinue | ForEach-Object {
-        Set-ItemProperty -Path $_.PsPath -Name "NetbiosOptions" -Type DWord -Value 0
-    }
-}
-
-function Disable-LLMNR {
-    Write-Output "Désactivation de LLMNR (résolution de noms multicast, vecteur d'attaque connu)..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "EnableMulticast" -Type DWord -Value 0
-}
-function Enable-LLMNR {
-    Write-Output "Réactivation de LLMNR..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "EnableMulticast" -ErrorAction SilentlyContinue
-}
-
-function Disable-RemoteAssistance {
-    Write-Output "Désactivation de l'assistance à distance..."
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" -Name "fAllowToGetHelp" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-RemoteAssistance {
-    Write-Output "Réactivation de l'assistance à distance..."
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" -Name "fAllowToGetHelp" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-
-function Disable-RemoteDesktop {
-    Write-Output "Désactivation du Bureau à distance (ignorer si tu l'utilises)..."
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-    Disable-NetFirewallRule -DisplayGroup "Bureau à distance" -ErrorAction SilentlyContinue
-    Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
-}
-function Enable-RemoteDesktop {
-    Write-Output "Réactivation du Bureau à distance..."
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-    Enable-NetFirewallRule -DisplayGroup "Bureau à distance" -ErrorAction SilentlyContinue
-    Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
-}
-
-function Disable-AdminShares {
-    Write-Output "Désactivation des partages administratifs par défaut..."
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" -Name "AutoShareWks" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-function Enable-AdminShares {
-    Write-Output "Réactivation des partages administratifs par défaut..."
-    Remove-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" -Name "AutoShareWks" -ErrorAction SilentlyContinue
-}
-
-function Enable-ControlledFolderAccess {
-    Write-Output "Activation de l'accès contrôlé aux dossiers (protection anti-ransomware Defender)..."
-    Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction SilentlyContinue
-}
-function Disable-ControlledFolderAccess {
-    Write-Output "Désactivation de l'accès contrôlé aux dossiers..."
-    Set-MpPreference -EnableControlledFolderAccess Disabled -ErrorAction SilentlyContinue
-}
-
-function Enable-CoreIsolationMemoryIntegrity {
-    Write-Output "Activation de l'intégrité de la mémoire (isolation du noyau)... (redémarrage requis, vérifier compatibilité pilotes avant)"
-    if (!(Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity")) {
-        New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -Force | Out-Null
-    }
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -Name "Enabled" -Type DWord -Value 1
-}
-function Disable-CoreIsolationMemoryIntegrity {
-    Write-Output "Désactivation de l'intégrité de la mémoire..."
-    Remove-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -Name "Enabled" -ErrorAction SilentlyContinue
-}
-
-#endregion
-
-# ------------------------------------------------------------------
-#region Services & Performance
-# ------------------------------------------------------------------
-
-function Disable-Hibernation {
-    Write-Output "Désactivation de l'hibernation (libère de l'espace disque)..."
-    powercfg /HIBERNATE OFF 2>&1 | Out-Null
-}
-function Enable-Hibernation {
-    Write-Output "Activation de l'hibernation..."
-    powercfg /HIBERNATE ON 2>&1 | Out-Null
-}
-
-function Disable-Superfetch {
-    Write-Output "Arrêt et désactivation de SysMain (ex-Superfetch)... recommandé si disque SSD"
-    Stop-Service "SysMain" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-    Set-Service "SysMain" -StartupType Disabled -ErrorAction SilentlyContinue
-}
-function Enable-Superfetch {
-    Write-Output "Réactivation de SysMain (ex-Superfetch)..."
-    Set-Service "SysMain" -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service "SysMain" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-}
-
-function Disable-DiagTrack {
-    Write-Output "Arrêt et désactivation du service de télémétrie DiagTrack..."
-    Stop-Service "DiagTrack" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-    Set-Service "DiagTrack" -StartupType Disabled -ErrorAction SilentlyContinue
-}
-function Enable-DiagTrack {
-    Write-Output "Réactivation du service DiagTrack..."
-    Set-Service "DiagTrack" -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service "DiagTrack" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-}
-
-function Set-P2PUpdateLocalOnly {
-    Write-Output "Restriction des mises à jour en P2P au réseau local uniquement..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Name "DODownloadMode" -Type DWord -Value 1
-}
-function Set-P2PUpdateDisabled {
-    Write-Output "Désactivation complète des mises à jour en P2P..."
-    if (!(Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization")) { New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Force | Out-Null }
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Name "DODownloadMode" -Type DWord -Value 0
-}
-function Set-P2PUpdateInternet {
-    Write-Output "Autorisation des mises à jour en P2P via Internet (comportement par défaut)..."
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Name "DODownloadMode" -ErrorAction SilentlyContinue
-}
-
-function Enable-StorageSense {
-    Write-Output "Activation du nettoyage automatique de disque (Storage Sense)..."
-    if (!(Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy")) {
-        New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" -Force | Out-Null
-    }
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" -Name "01" -Type DWord -Value 1
-}
-function Disable-StorageSense {
-    Write-Output "Désactivation du nettoyage automatique de disque (Storage Sense)..."
-    Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" -Recurse -ErrorAction SilentlyContinue
-}
-
-function Disable-ScheduledDefrag {
-    Write-Output "Désactivation de la défragmentation programmée (inutile sur SSD)..."
-    Disable-ScheduledTask -TaskName "Microsoft\Windows\Defrag\ScheduledDefrag" -ErrorAction SilentlyContinue | Out-Null
-}
-function Enable-ScheduledDefrag {
-    Write-Output "Réactivation de la défragmentation programmée..."
-    Enable-ScheduledTask -TaskName "Microsoft\Windows\Defrag\ScheduledDefrag" -ErrorAction SilentlyContinue | Out-Null
-}
-
-function Enable-ClipboardHistory {
-    Write-Output "Activation de l'historique du presse-papiers..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Clipboard" -Name "EnableClipboardHistory" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-function Disable-ClipboardHistory {
-    Write-Output "Désactivation de l'historique du presse-papiers..."
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Clipboard" -Name "EnableClipboardHistory" -ErrorAction SilentlyContinue
-}
-
-function Disable-Autoplay {
-    Write-Output "Désactivation de la lecture automatique..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers" -Name "DisableAutoplay" -Type DWord -Value 1 -ErrorAction SilentlyContinue
-}
-function Enable-Autoplay {
-    Write-Output "Réactivation de la lecture automatique..."
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers" -Name "DisableAutoplay" -Type DWord -Value 0 -ErrorAction SilentlyContinue
-}
-
-function Disable-XboxServices {
-    Write-Output "Désactivation des services Xbox en arrière-plan (utile si tu ne joues pas)..."
-    foreach ($svc in @("XblAuthManager","XblGameSave","XboxGipSvc","XboxNetApiSvc")) {
-        Stop-Service $svc -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-        Set-Service $svc -StartupType Disabled -ErrorAction SilentlyContinue
-    }
-}
-function Enable-XboxServices {
-    Write-Output "Réactivation des services Xbox en arrière-plan..."
-    foreach ($svc in @("XblAuthManager","XblGameSave","XboxGipSvc","XboxNetApiSvc")) {
-        Set-Service $svc -StartupType Manual -ErrorAction SilentlyContinue
-    }
-}
-
-function Disable-WAPPush {
-    Write-Output "Arrêt et désactivation du service d'alertes WAP push..."
-    Stop-Service "dmwappushservice" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-    Set-Service "dmwappushservice" -StartupType Disabled -ErrorAction SilentlyContinue
-}
-function Enable-WAPPush {
-    Write-Output "Réactivation du service d'alertes WAP push..."
-    Set-Service "dmwappushservice" -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service "dmwappushservice" -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
-}
-
-#endregion
-
-Export-ModuleMember -Function *
+Export-ModuleMember -Function Test-IsAdmin, Get-DataFolder, Initialize-DataFolder, Import-Win11Catalog, Get-Win11Journal,
+    Get-Win11TweakStatus, Invoke-Win11Tweak, Undo-Win11Tweak, New-Win11RestorePoint

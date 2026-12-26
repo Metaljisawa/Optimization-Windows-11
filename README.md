@@ -1,59 +1,69 @@
-# Optimization-Windows11
-Adapté du projet Optimization-Windows-V3 (Windows 10)
-pour Windows 11 (24H2/25H2), lui-même inspiré de la base bien connue
-Disassembler0/Win10-Initial-Setup-Script.
+# Optimization-Windows-11
 
-# ⚠️ Comme pour tout script de ce type : usage à tes risques, teste d'abord sur une machine
-non critique ou avec un point de restauration récent. Certains tweaks (SMB1, Bureau à distance,
-partages administratifs) peuvent casser des usages spécifiques (partage réseau, accès distant) —
-lis bien chaque ligne du menu avant de valider.
+Réglages de confidentialité, de sécurité et de services pour Windows 11, et désinstallation des applications préinstallées.
 
-# Fichiers
-`Win11.psm1` — module contenant toutes les fonctions de tweaks (bloatware, confidentialité,
-sécurité, services), organisées en paires `Disable-XXX` / `Enable-XXX` réversibles.
-`Win11.ps1` — script principal : ouvre un menu interactif pour cocher les tweaks à appliquer,
-demande confirmation, propose un point de restauration, exécute et journalise le résultat.
-Les deux fichiers doivent rester dans le même dossier.
+- **Rien n'est masqué** : chaque modification est relue ; un réglage que Windows a refusé est signalé en échec.
+- **Réversible** : l'état d'origine est enregistré avant chaque modification, puis restauré par `-Undo`.
+- **Simulation** : `-WhatIf` montre ce qui changerait, sans droits administrateur.
 
-# Utilisation
-Télécharge les deux fichiers dans un même dossier.
-Clic droit sur `Win11.ps1` → Exécuter avec PowerShell, en tant qu'administrateur
-(ou ouvre PowerShell en admin, `cd` dans le dossier, puis `.\Win11.ps1`).
-Si Windows bloque l'exécution de scripts, lance d'abord (dans PowerShell admin) :
+> Testez d'abord sur une machine non critique et gardez une sauvegarde. Les applications désinstallées ne sont pas
+> restaurées par `-Undo` : il faut les réinstaller depuis le Microsoft Store.
+
+## Prérequis
+
+Windows 11 64 bits et Windows PowerShell 5.1 (fourni avec Windows). PowerShell 7 est refusé.
+
+## Utilisation
+
+Gardez `Win11.ps1`, `Win11.psm1` et `Win11.Catalog.psd1` dans le même dossier.
+
+**Menu** : clic droit sur `Win11.ps1`, puis *Exécuter avec PowerShell*. Le script demande lui-même l'élévation, puis
+affiche les réglages qui ne sont pas encore en place.
+
+**Ligne de commande**, depuis PowerShell en administrateur (si l'exécution de scripts est bloquée :
+`Set-ExecutionPolicy -Scope Process Bypass`) :
+
+| Commande | Effet |
+|---|---|
+| `.\Win11.ps1 -List` | Affiche tous les réglages et leur état (lecture seule) |
+| `.\Win11.ps1 -Recommended -WhatIf` | Simule les réglages conseillés |
+| `.\Win11.ps1 -Recommended` | Applique les réglages conseillés (réversibles, risque faible) |
+| `.\Win11.ps1 -Apply Widgets,App.Clipchamp` | Applique des réglages précis |
+| `.\Win11.ps1 -Undo` | Annule la dernière application ; relancer pour remonter plus loin |
+
+Options : `-Yes` (sans confirmation), `-NoRestorePoint`, `-AllowHighRisk`.
+Codes de sortie : `0` succès, `1` erreur préalable, `2` au moins un échec, `3` annulé.
+
+Journaux et sauvegardes : `C:\ProgramData\Optimization-Windows-11`, accessible aux seuls administrateurs.
+
+## Personnaliser
+
+Tout est dans `Win11.Catalog.psd1`, sans code à écrire. Exemple de réglage :
+
 ```powershell
-   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-   ```
-Une fenêtre de sélection (Out-GridView) liste tous les tweaks disponibles, groupés par
-catégorie (Bloatware / Confidentialité / Sécurité / Services). Sélectionne les lignes
-voulues (Ctrl+clic ou Maj+clic pour une sélection multiple), puis clique sur OK.
-Le script affiche un récapitulatif, propose de créer un point de restauration, demande
-confirmation, puis applique les tweaks un par un.
-Un redémarrage est recommandé à la fin.
+@{
+    Id = 'MonReglage'; Category = 'Système'; Risk = 'Faible'; Recommended = $false; Restart = 'Session'
+    Label = 'Ce que voit l''utilisateur'
+    Note  = 'Ce qu''il doit savoir avant'
+    Operations = @( @{ Type = 'Registry'; Path = 'HKCU:\Software\...'; Name = 'Valeur'; Value = 1 } )
+}
+```
 
-# Personnaliser
-Liste du bloatware : modifie le tableau `$BloatwareCatalog` en haut de `Win11.ps1`
-(ajoute/retire des lignes `Package` / `Display`).
-Ajouter un tweak : écris la fonction `Disable-XXX` / `Enable-XXX` dans `Win11.psm1`,
-puis ajoute une ligne correspondante dans `$TweakCatalog` (`Win11.ps1`) avec la catégorie,
-le libellé affiché, et l'action (`Action={ Disable-XXX }`).
-Différences principales avec la version Windows 10 d'origine
-Ajout de tweaks propres à Windows 11 : Widgets, Copilot, icône Chat/Teams, recommandations
-du menu Démarrer, services Xbox.
-Bloatware mis à jour (Clipchamp, Dev Home, nouvel Outlook, appli Copilot, "Xbox App" nouvelle
-génération `Microsoft.GamingApp`...).
-Suppression des tweaks obsolètes sur Windows 11 (Wi-Fi Sense n'existe plus, drapeau de
-compatibilité Meltdown/CVE-2017-5754 obsolète, menu de démarrage F8 peu pertinent).
-Remplacement des dizaines de fonctions `Remove-XXX` quasi identiques de l'original par une
-fonction générique `Remove-BloatwareApp` paramétrée : moins de duplication, plus simple à
-étendre.
+Types d'opération : `Registry`, `Service`, `Task`, `Appx`, `Feature`, `FirewallGroup` (désactivés, sauf `Registry` qui écrit
+`Value`), et les cas particuliers `NetBios`, `SmbServer1`, `DefenderCfa`, `Hibernation`. Le catalogue est validé au démarrage.
 
-Menu interactif à sélection multiple au lieu de commenter/décommenter des lignes à la main.
-Journalisation automatique (transcript `.log`) et point de restauration optionnel avant
-exécution.
+Enregistrez les fichiers en **UTF-8 avec BOM**, sans quoi PowerShell 5.1 corrompt les accents.
 
-# Note sur la fiabilité dans le temps
-Les noms de paquets AppX et certaines clés de registre propres à l'interface (Widgets, Copilot,
-icône Chat) peuvent changer d'une mise à jour de fonctionnalités à l'autre (24H2 → 25H2 → 26H1...).
-Si un tweak semble sans effet, vérifie via `Get-AppxPackage -AllUsers` (pour le nom d'un paquet)
-ou l'Éditeur de stratégie de groupe / de registre pour confirmer que la clé existe toujours sous
-ce nom sur ta version de build.
+## Tests
+
+```powershell
+Invoke-Pester .\tests
+```
+
+Sous Windows PowerShell 5.1, avec Pester 3.4 (fourni avec Windows), sans droits administrateur.
+
+## Origine et licence
+
+MIT. Adapté d'Optimization-Windows-V3, lui-même inspiré de
+[Disassembler0/Win10-Initial-Setup-Script](https://github.com/Disassembler0/Win10-Initial-Setup-Script) (MIT).
+Le détail des changements est dans [AUDIT.md](AUDIT.md).
